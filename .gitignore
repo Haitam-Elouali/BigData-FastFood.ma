@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+data/*.jsonl
+data/orders_history.jsonl
+.vscode/
+.DS_Store
