@@ -54,8 +54,7 @@ def main() -> None:
             F.lit("client").alias("type"),
             F.col("city").alias("ville"),
             F.lit(None).cast("string").alias("categorie"),
-        )
-        .distinct()
+            ).dropDuplicates(["id"])
     )
     restaurant_vertices = (
         restaurants.select(

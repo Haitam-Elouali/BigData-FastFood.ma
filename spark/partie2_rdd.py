@@ -97,13 +97,13 @@ def main() -> None:
         top5 = (
             cached.map(lambda e: (e["restaurant_id"], 1))
             .reduceByKey(lambda a, b: a + b)
-            .takeOrdered(5, key=lambda kv: -kv[1])
+            .takeOrdered(5, key=lambda kv: (-kv[1], kv[0]))
         )
         # Variante demandée par l'énoncé : sortBy puis take.
         top5_bis = (
             cached.map(lambda e: (e["restaurant_id"], 1))
             .reduceByKey(lambda a, b: a + b)
-            .sortBy(lambda kv: kv[1], ascending=False)
+            .sortBy(lambda kv: (-kv[1], kv[0]))
             .take(5)
         )
 

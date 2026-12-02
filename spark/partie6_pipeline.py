@@ -242,7 +242,7 @@ def main() -> None:
         enriched.groupBy(F.session_window("event_time", "5 minutes"), "courier_id")
         .agg(
             F.count("*").alias("nb_evenements"),
-            F.round((F.unix_max("event_time") - F.unix_min("event_time")) / 60.0, 1)
+            F.round((F.max(F.unix_timestamp("event_time")) - F.min(F.unix_timestamp("event_time"))) / 60.0, 1)
             .alias("duree_min"),
         )
     )

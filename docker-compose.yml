@@ -128,7 +128,7 @@ services:
 
   # ----------------------------------------------------------------- MinIO
   minio:
-    image: minio/minio:latest
+    image: pgsty/silo:latest # remplacement de minio/minio (retiré de Docker Hub en 09/2026)
     container_name: fastfood-minio
     hostname: minio
     command: server /data --console-address ":9001"
@@ -149,7 +149,7 @@ services:
 
   # Crée le bucket "lake" et dépose le référentiel restaurants s'il existe.
   minio-init:
-    image: minio/mc:latest
+    image: pgsty/mc:latest # remplacement de minio/mc (retiré de Docker Hub en 09/2026)
     container_name: fastfood-minio-init
     depends_on:
       minio:
@@ -168,13 +168,13 @@ services:
   # Client MinIO pour les commandes ponctuelles :
   #   docker compose run --rm mc ls --recursive local/lake
   mc:
-    image: minio/mc:latest
+    image: pgsty/mc:latest # remplacement de minio/mc (retiré de Docker Hub en 09/2026)
     profiles: ["tools"]
     environment:
       MC_HOST_local: http://minioadmin:minioadmin@minio:9000
     volumes:
       - ./data:/data
-    entrypoint: ["mc"]
+    entrypoint: ["/usr/bin/mc"]
     networks: [lake]
 
 volumes:

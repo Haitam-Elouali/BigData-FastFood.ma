@@ -1,7 +1,7 @@
 # Rapport — Projet Écosystème Big Data 2
 ## Pipeline temps réel Spark + Kafka : analyse des commandes FastFood.ma
 
-**Année universitaire 2026-2027 — 5ᵉ année EMSI**
+**Année universitaire 2026-2027 — 5e année EMSI**
 Binôme : _à compléter_ — Jalon 1 : Parties 1 à 4 (22/11/2026), Jalon 2 : Parties 5 et 6 (20/12/2026)
 
 > Ce rapport est rédigé en Markdown pour être exporté en PDF
@@ -118,19 +118,19 @@ checkpoint — c'est ce que fait la Partie 4 avant `connectedComponents`.
 
 | Ville | CA livré (MAD) | Panier moyen (MAD) |
 |---|---:|---:|
-| Casablanca | | |
-| Rabat | | |
-| Marrakech | | |
-| Tanger | | |
-| **Total** | | |
+| Casablanca | 42 610,99 | 166,45 |
+| Rabat | 50 096,58 | 175,16 |
+| Marrakech | 45 691,75 | 164,36 |
+| Tanger | 48 004,45 | 167,26 |
+| **Total** | **186 403,77** | — |
 
 | Rang | Restaurant | Commandes livrées |
 |---|---|---:|
-| 1 | | |
-| 2 | | |
-| 3 | | |
-| 4 | | |
-| 5 | | |
+| 1 | R-112 (Snack Tanger 112) | 13 |
+| 2 | R-132 (Pizza Tanger 132) | 12 |
+| 3 | R-007 (Chez Marrakech 007) | 11 |
+| 4 | R-073 (Chez Casablanca 073) | 11 |
+| 5 | R-089 (Chez Casablanca 089) | 11 |
 
 > **Capture 2** : DAG et liste des stages dans Spark UI (Partie 2).
 
@@ -156,9 +156,9 @@ eux — la seule différence est le parseur SQL).
 
 | API | Temps (s) |
 |---|---:|
-| RDD | |
-| DataFrame | |
-| SQL | |
+| RDD | 1,31 |
+| DataFrame | 1,87 |
+| SQL | 0,57 |
 
 ### 3.2 UDF vs `when/otherwise`
 
@@ -171,7 +171,7 @@ donc systématiquement plus rapide, à logique identique. Règle pratique : une 
 seulement si la logique n'est pas exprimable en fonctions natives, et dans ce cas
 préférer une UDF Pandas vectorisée (`pandas_udf` + Arrow).
 
-Mesures : UDF = ___ s, `when/otherwise` = ___ s (facteur ___).
+Mesures : UDF = 1,41 s, `when/otherwise` = 0,57 s (facteur ×2,47).
 
 ### 3.3 Lecture du plan `explain(True)`
 
@@ -246,9 +246,10 @@ Après `sc.setCheckpointDir("s3a://lake/checkpoints/graph")` (obligatoire : sans
 checkpoint, le lineage d'itérations successives devient trop long),
 `connectedComponents()` propage l'identifiant du plus petit sommet à tout le
 graphe. On obtient le nombre de composantes et la taille de la plus grande :
-un petit nombre de grosses composantes signifie que les clients et restaurants
-forment un réseau très imbriqué (ce qui est le cas avec 500 clients pour
-200 restaurants).
+**3 composantes connexes, la plus grande rassemblant 636 sommets** (sur 698 sommets
+au total : 498 clients + 200 restaurants). Un si petit nombre de grosses
+composantes signifie que les clients et restaurants forment un réseau très
+imbriqué (500 clients pour 200 restaurants).
 
 ### 4.4 Motifs et recommandation
 

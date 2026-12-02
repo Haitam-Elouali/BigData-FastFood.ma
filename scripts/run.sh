@@ -5,5 +5,7 @@
 #       /home/jovyan/work/spark/partie2_rdd.py
 set -euo pipefail
 
+export SPARK_HOME="${SPARK_HOME:-/usr/local/spark}"
+export PYTHONPATH="${SPARK_HOME}/python:${SPARK_HOME}/python/lib/py4j-0.10.9.7-src.zip${PYTHONPATH:+:${PYTHONPATH}}"
 export PYSPARK_SUBMIT_ARGS="--driver-memory ${DRIVER_MEMORY:-2g} pyspark-shell"
-exec python "$@"
+exec /opt/conda/envs/py38/bin/python "$@"

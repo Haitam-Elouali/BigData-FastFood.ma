@@ -135,8 +135,11 @@ def build_spark(
         # ---- réglages généraux ---------------------------------------------
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", str(shuffle_partitions))
-        .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+        .config("spark.serializer", "org.apache.spark.serializer.JavaSerializer")
         .config("spark.sql.streaming.schemaInference", "true")
+        # ---- alignement Python Driver/Executors -----------------------------
+        .config("spark.executorEnv.PYSPARK_PYTHON", os.environ.get("PYSPARK_EXEC_PYTHON", "/usr/bin/python3.8"))
+        .config("spark.pyspark.python", os.environ.get("PYSPARK_EXEC_PYTHON", "/usr/bin/python3.8"))
     )
 
     if packages:
