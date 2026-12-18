@@ -41,6 +41,13 @@ COURIER_PREFIX = {
     "Marrakech": "L-MAR",
     "Tanger": "L-TAN",
 }
+
+
+def courier_prefix(city: str) -> str:
+    """Préfixe livreur pour une ville (gère aussi les villes hors dictionnaire)."""
+    if city in COURIER_PREFIX:
+        return COURIER_PREFIX[city]
+    return "L-" + city.strip()[:3].upper()
 CATEGORIES = ["pizza", "tacos", "sushi", "marocain", "burger", "salade"]
 CUSTOMERS = 500          # petit vivier : les clients recommandonnent, donc graphe dense
 LATE_RATIO = 0.05        # 5 % d'événements en retard
@@ -87,15 +94,24 @@ def new_order(rng: random.Random, restaurants: list[dict], seq: int) -> dict:
         "amount_mad": round(items * unit_price, 2),
         "items_count": items,
         "distance_km": round(rng.uniform(0.4, 12.0), 1),
-        "courier_id": f"{COURIER_PREFIX[restaurant['city']]}-{rng.randint(1, 25):02d}",
+        "courier_id": f"{courier_prefix(restaurant['city'])}-{rng.randint(1, 25):02d}",
     }
 
 
 def make_event(order: dict, status: str, when: datetime) -> dict:
-    event = dict(order)
-    event["status"] = status
-    event["event_time"] = when.strftime(TS_FORMAT)
-    return event
+    # Ordre des clés identique à l'exemple du PDF.
+    return {
+        "order_id": order["order_id"],
+        "restaurant_id": order["restaurant_id"],
+        "customer_id": order["customer_id"],
+        "city": order["city"],
+        "status": status,
+        "amount_mad": order["amount_mad"],
+        "items_count": order["items_count"],
+        "distance_km": order["distance_km"],
+        "courier_id": order["courier_id"],
+        "event_time": when.strftime(TS_FORMAT),
+    }
 
 
 def generate_events(
@@ -163,10 +179,10 @@ def with_realism(event: dict, rng: random.Random) -> list[dict]:
 # --------------------------------------------------------------------------- #
 # Modes
 # --------------------------------------------------------------------------- #
-def mode_restaurants(path: str, n: int) -> None:
-    restaurants = build_restaurants(n)
+def mode_restaurants(path: str, n: int, seed: int = 42) -> None:
+    restaurants = build_restaurants(n, seed)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
         for row in restaurants:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     print(f"[restaurants] {len(restaurants)} restaurants écrits dans {path}")
@@ -177,7 +193,7 @@ def mode_file(path: str, n: int, restaurants: list[dict]) -> None:
     rng = random.Random(99)
     count = 0
     start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
-    with open(path, "w", encoding="utf-8") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
         for event in generate_events(n, restaurants, start=start):
             for payload in with_realism(event, rng):
                 fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -265,10 +281,11 @@ def main() -> None:
     )
     parser.add_argument("--restaurants-out", default="data/restaurants.json")
     parser.add_argument("--restaurants", default="data/restaurants.json")
+    parser.add_argument("--seed", type=int, default=42, help="graine du référentiel restaurants")
     args = parser.parse_args()
 
     if args.mode == "restaurants":
-        mode_restaurants(args.restaurants_out, 200)
+        mode_restaurants(args.restaurants_out, 200, args.seed)
         return
 
     restaurants = [
@@ -276,6 +293,16 @@ def main() -> None:
         for line in open(args.restaurants, encoding="utf-8")
         if line.strip()
     ]
+    if not restaurants:
+        sys.exit(f"Aucun restaurant dans {args.restaurants}")
+    missing = [
+        i for i, r in enumerate(restaurants, 1)
+        if "restaurant_id" not in r or "city" not in r
+    ]
+    if missing:
+        sys.exit(
+            f"{args.restaurants} : champs restaurant_id/city manquants aux lignes {missing[:5]}"
+        )
 
     if args.mode == "file":
         mode_file(args.out or "data/orders_history.jsonl", args.n or 50000, restaurants)

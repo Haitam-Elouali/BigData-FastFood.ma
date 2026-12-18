@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Partie 6 - Pipeline de production Spark-Kafka.
 
+  * sink Bronze : JSON brut dans lake/bronze/orders_raw ;
   * dédoublonnage : dropDuplicates(["order_id","status"]) + watermark ;
   * enrichissement : jointure stream-static au référentiel + distance_band ;
   * sink Silver : Parquet partitionné par city et date ;
@@ -35,6 +36,7 @@ from common import (
     KAFKA_BOOTSTRAP,
     KAFKA_TOPIC,
     ORDERS_CLEAN,
+    ORDERS_RAW,
     ORDERS_SCHEMA,
     TS_FMT,
     banner,
@@ -70,6 +72,14 @@ def read_orders_stream(spark):
 # --------------------------------------------------------------------------- #
 # Sinks
 # --------------------------------------------------------------------------- #
+def write_bronze(batch_df, batch_id: int) -> None:
+    if batch_df.rdd.isEmpty():
+        return
+    rows = batch_df.count()
+    print(f"[bronze] batch {batch_id} : {rows} lignes -> {ORDERS_RAW}", flush=True)
+    batch_df.write.mode("append").json(ORDERS_RAW)
+
+
 def write_silver(batch_df, batch_id: int) -> None:
     if batch_df.rdd.isEmpty():
         return
@@ -113,7 +123,11 @@ def show_gold_history(spark) -> None:
 def list_checkpoint_offsets(spark) -> None:
     """Montre le fichier `offsets/<batch>` qui matérialise la reprise."""
     banner("Checkpoints : dernier offset commité")
-    for name in ("silver_orders_clean", "gold_kpi_city_10min"):
+    for name in (
+        "bronze_orders_raw",
+        "silver_orders_clean",
+        "gold_kpi_city_10min",
+    ):
         path = f"{CHECKPOINTS}/{name}/offsets"
         try:
             jvm = spark._jvm
@@ -166,6 +180,20 @@ def main() -> None:
     )
 
     parsed = read_orders_stream(spark)
+
+    # 0. sink Bronze : événements JSON tels que lus dans Kafka --------------
+    q_bronze = (
+        parsed.select(
+            "order_id", "restaurant_id", "customer_id", "city", "status",
+            "amount_mad", "items_count", "distance_km", "courier_id",
+            "event_time", "topic", "partition", "offset",
+        )
+        .writeStream.foreachBatch(write_bronze)
+        .outputMode("append")
+        .option("checkpointLocation", f"{CHECKPOINTS}/bronze_orders_raw")
+        .trigger(processingTime="20 seconds")
+        .start()
+    )
 
     # 1 + 2. dédoublonnage puis enrichissement -------------------------------
     dedup = parsed.withWatermark("event_time", WATERMARK).dropDuplicates(
@@ -258,6 +286,7 @@ def main() -> None:
 
     print(
         "\nRequêtes lancées :\n"
+        f"  Bronze  : {ORDERS_RAW} (JSON brut)\n"
         f"  Silver  : {ORDERS_CLEAN} (Parquet, partitionné city/event_date)\n"
         f"  Gold    : {GOLD_KPI} (Delta Lake)\n"
         "  Sliding : taux d'annulation 10 min / 5 min (console)\n"
@@ -274,7 +303,7 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\nInterruption demandée.")
     finally:
-        for query in (q_silver, q_gold, q_sliding, q_sessions):
+        for query in (q_bronze, q_silver, q_gold, q_sliding, q_sessions):
             if query.isActive:
                 query.stop()
         print("Requêtes arrêtées.")

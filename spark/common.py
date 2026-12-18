@@ -96,6 +96,18 @@ RESTAURANTS_SCHEMA = StructType(
     ]
 )
 
+# Schéma permissif pour lire restaurants.json quel que soit son format :
+# référentiel restaurants OU fichier d'événements (même schéma que orders).
+RESTAURANTS_FILE_SCHEMA = StructType(
+    list(ORDERS_SCHEMA.fields)
+    + [
+        StructField("name", StringType(), True),
+        StructField("category", StringType(), True),
+        StructField("latitude", DoubleType(), True),
+        StructField("longitude", DoubleType(), True),
+    ]
+)
+
 
 # --------------------------------------------------------------------------- #
 # Session Spark
@@ -169,7 +181,35 @@ def read_orders_history(spark: SparkSession) -> DataFrame:
 
 
 def read_restaurants(spark: SparkSession) -> DataFrame:
-    return spark.read.schema(RESTAURANTS_SCHEMA).json(RESTAURANTS_PATH)
+    """Lit le référentiel restaurants en acceptant le schéma présent dans le fichier.
+
+    - si le fichier contient name/category/latitude/longitude : référentiel classique ;
+    - sinon (fichier au schéma orders) : on construit une dimension restaurant
+      à partir de restaurant_id et city, avec des valeurs par défaut pour les
+      champs absents (name = restaurant_id, category = "non_renseignee").
+    """
+    raw = spark.read.schema(RESTAURANTS_FILE_SCHEMA).json(RESTAURANTS_PATH)
+    has_reference_fields = (
+        raw.filter(F.col("name").isNotNull() | F.col("category").isNotNull())
+        .limit(1)
+        .count()
+        > 0
+    )
+    if has_reference_fields:
+        return raw.select(
+            "restaurant_id", "name", "city", "category", "latitude", "longitude"
+        )
+    return (
+        raw.select(
+            "restaurant_id",
+            F.col("restaurant_id").alias("name"),
+            "city",
+            F.lit("non_renseignee").alias("category"),
+            "latitude",
+            "longitude",
+        )
+        .dropDuplicates(["restaurant_id"])
+    )
 
 
 def read_silver_orders(spark: SparkSession) -> DataFrame:
