@@ -5,3 +5,8 @@ data/*.jsonl
 data/orders_history.jsonl
 .vscode/
 .DS_Store
+
+# Nettoyage runtime
+spark-warehouse/
+metastore_db/
+derby.log

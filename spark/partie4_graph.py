@@ -1,77 +1,193 @@
 #!/usr/bin/env python3
 """Partie 4 - Analyse de graphes avec GraphFrames.
 
-Graphe biparti client -> restaurant construit depuis la couche Silver (Partie 3) :
-  * sommets : clients et restaurants (colonne `id` obligatoire) ;
-  * arêtes  : un lien par couple (client, restaurant), agrégé en nombre de
-              commandes et montant total (colonnes `src` / `dst` obligatoires).
-
-Au programme : degrés, PageRank, composantes connexes, recherche de motifs,
-aggregateMessages (modèle Pregel).
-
-Lancement :
-    docker compose exec jupyter bash /home/jovyan/work/scripts/run.sh \
-        /home/jovyan/work/spark/partie4_graph.py
+Graphe biparti client -> restaurant construit depuis la couche Silver.
+Affiche uniquement les validations et les résultats des calculs.
 """
 
 from __future__ import annotations
+
+import warnings
 
 from graphframes import GraphFrame
 from graphframes.lib import AggregateMessages as AM
 from pyspark.sql import Window
 from pyspark.sql import functions as F
+from pyspark.sql.types import DecimalType
 
 from common import (
     LAKE,
     ORDERS_HISTORY_PARQUET,
-    read_restaurants,
+    RESTAURANTS_PATH,
+    RESTAURANTS_SCHEMA,
     build_spark,
     banner,
 )
 
+EXPECTED_RESTAURANTS = 200
+EXPECTED_CITIES = {"Casablanca", "Rabat", "Marrakech", "Tanger"}
+EXPECTED_CATEGORIES = {"pizza", "tacos", "sushi", "marocain", "burger", "salade"}
 
-def main() -> None:
-    spark = build_spark("FastFood-04-GraphFrames", extras=("s3", "graphframes"))
-    sc = spark.sparkContext
 
-    # GraphFrames (PageRank, connectedComponents) utilise le checkpointing pour
-    # couper le lineage devenu très long : indispensable sur un lac S3.
-    sc.setCheckpointDir(f"{LAKE}/checkpoints/graph")
-    spark.sparkContext.setLogLevel("ERROR")
+def load_and_validate_restaurants(spark):
+    banner("VALIDATION DU REFERENTIEL RESTAURANTS")
 
-    banner("PARTIE 4 - GraphX / GraphFrames")
+    restaurants = spark.read.schema(RESTAURANTS_SCHEMA).json(RESTAURANTS_PATH)
+
+    total = restaurants.count()
+    distinct_ids = restaurants.select("restaurant_id").distinct().count()
+    duplicate_ids = (
+        restaurants.groupBy("restaurant_id")
+        .count()
+        .filter(F.col("count") > 1)
+        .count()
+    )
+    invalid_rows = restaurants.filter(
+        F.col("restaurant_id").isNull()
+        | F.col("name").isNull()
+        | F.col("city").isNull()
+        | F.col("category").isNull()
+        | F.col("latitude").isNull()
+        | F.col("longitude").isNull()
+    ).count()
+
+    cities = {r["city"] for r in restaurants.select("city").distinct().collect()}
+    categories = {
+        r["category"] for r in restaurants.select("category").distinct().collect()
+    }
+
+    print(f"Fichier MinIO        : {RESTAURANTS_PATH}")
+    print(f"Nombre restaurants   : {total}")
+    print(f"Identifiants uniques : {distinct_ids}")
+    print(f"Doublons ID          : {duplicate_ids}")
+    print(f"Lignes invalides     : {invalid_rows}")
+    print(f"Villes               : {sorted(cities)}")
+    print(f"Catégories           : {sorted(categories)}")
+
+    errors = []
+    if total != EXPECTED_RESTAURANTS:
+        errors.append(f"{EXPECTED_RESTAURANTS} restaurants attendus, {total} trouvés")
+    if distinct_ids != EXPECTED_RESTAURANTS or duplicate_ids > 0:
+        errors.append("Les identifiants des restaurants ne sont pas uniques")
+    if invalid_rows > 0:
+        errors.append("Le référentiel contient des champs obligatoires vides")
+    if cities != EXPECTED_CITIES:
+        errors.append("Les villes ne correspondent pas aux quatre villes attendues")
+    if categories != EXPECTED_CATEGORIES:
+        errors.append("Les catégories ne correspondent pas aux six catégories attendues")
+
+    if errors:
+        raise ValueError(
+            "Référentiel MinIO invalide :\n- "
+            + "\n- ".join(errors)
+            + "\nRegénérez data/restaurants.json puis copiez-le dans MinIO."
+        )
+
+    print("Statut référentiel : VALIDE")
+    return restaurants
+
+
+def load_and_validate_silver(spark, restaurants):
+    banner("VALIDATION DES DONNEES SILVER")
 
     silver = spark.read.parquet(ORDERS_HISTORY_PARQUET)
-    delivered = silver.filter(F.col("status") == "DELIVERED").cache()
-    restaurants = read_restaurants(spark).select(
-        "restaurant_id", "name", "city", "category"
+    print(f"Source Silver       : {ORDERS_HISTORY_PARQUET}")
+    print(f"Nombre total lignes : {silver.count()}")
+
+    required_columns = {
+        "order_id", "restaurant_id", "customer_id", "city", "status", "amount_mad"
+    }
+    missing_columns = required_columns - set(silver.columns)
+    if missing_columns:
+        raise ValueError(f"Colonnes manquantes dans Silver : {sorted(missing_columns)}")
+    if "category" not in silver.columns:
+        raise ValueError("Colonne category absente de Silver. Relancez la Partie 3.")
+
+    invalid_categories = silver.filter(
+        F.col("category").isNull()
+        | (~F.col("category").isin(list(EXPECTED_CATEGORIES)))
+    ).count()
+    if invalid_categories:
+        raise ValueError(
+            f"{invalid_categories} lignes Silver ont une catégorie incorrecte. "
+            "Mettez à jour le référentiel MinIO puis relancez la Partie 3."
+        )
+
+    delivered_raw = silver.filter(F.col("status") == "DELIVERED")
+    before_dedup = delivered_raw.count()
+    delivered = (
+        delivered_raw.dropDuplicates(["order_id", "status"])
+        .filter(F.col("customer_id").isNotNull() & F.col("restaurant_id").isNotNull())
+        .cache()
+    )
+    after_dedup = delivered.count()
+
+    print(f"Commandes DELIVERED avant dédoublonnage : {before_dedup}")
+    print(f"Commandes DELIVERED après dédoublonnage: {after_dedup}")
+    print(f"Doublons supprimés                    : {before_dedup - after_dedup}")
+
+    if after_dedup == 0:
+        raise ValueError("Aucune commande DELIVERED disponible dans Silver.")
+
+    reference_ids = restaurants.select("restaurant_id").distinct()
+    unknown_count = (
+        delivered.select("restaurant_id").distinct()
+        .join(reference_ids, "restaurant_id", "left_anti")
+        .count()
+    )
+    reference_cities = restaurants.select(
+        "restaurant_id", F.col("city").alias("reference_city")
+    )
+    city_mismatches = (
+        delivered.alias("o")
+        .join(reference_cities.alias("r"), "restaurant_id", "inner")
+        .filter(F.col("o.city") != F.col("r.reference_city"))
+        .count()
     )
 
-    # ------------------------------------------------------------- 1. graphe
-    client_vertices = (
-        delivered.select(
-            F.col("customer_id").alias("id"),
-            F.lit("client").alias("type"),
-            F.col("city").alias("ville"),
-            F.lit(None).cast("string").alias("categorie"),
-            ).dropDuplicates(["id"])
-    )
-    restaurant_vertices = (
-        restaurants.select(
-            F.col("restaurant_id").alias("id"),
-            F.lit("restaurant").alias("type"),
-            F.col("city").alias("ville"),
-            F.col("category").alias("categorie"),
+    print(f"Restaurants inconnus dans Silver : {unknown_count}")
+    print(f"Commandes avec ville incohérente  : {city_mismatches}")
+
+    if unknown_count or city_mismatches:
+        delivered.unpersist()
+        raise ValueError(
+            "Les données Silver ne correspondent pas au référentiel. "
+            "Régénérez l'historique et relancez les Parties 2 et 3."
         )
-        .distinct()
-    )
+
+    print("Statut Silver : VALIDE")
+    return delivered
+
+
+def build_graph(delivered, restaurants):
+    banner("CONSTRUCTION DU GRAPHE CLIENT -> RESTAURANT")
+
+    client_vertices = delivered.select(
+        F.col("customer_id").alias("id"),
+        F.lit("client").alias("type"),
+        F.lit(None).cast("string").alias("ville"),
+        F.lit(None).cast("string").alias("categorie"),
+    ).dropDuplicates(["id"])
+
+    restaurant_vertices = restaurants.select(
+        F.col("restaurant_id").alias("id"),
+        F.lit("restaurant").alias("type"),
+        F.col("city").alias("ville"),
+        F.col("category").alias("categorie"),
+    ).dropDuplicates(["id"])
+
     vertices = client_vertices.unionByName(restaurant_vertices).cache()
+
+    amount_decimal = F.coalesce(
+        F.col("amount_mad").cast(DecimalType(18, 2)),
+        F.lit(0).cast(DecimalType(18, 2)),
+    )
 
     edges = (
         delivered.groupBy("customer_id", "restaurant_id")
         .agg(
-            F.count("*").alias("nb_commandes"),
-            F.round(F.sum("amount_mad"), 2).alias("montant_total"),
+            F.countDistinct("order_id").alias("nb_commandes"),
+            F.sum(amount_decimal).alias("montant_total"),
         )
         .select(
             F.col("customer_id").alias("src"),
@@ -82,180 +198,274 @@ def main() -> None:
         .cache()
     )
 
-    g = GraphFrame(vertices, edges)
-    print(f"Sommets : {vertices.count()}  (clients : {client_vertices.count()}, "
-          f"restaurants : {restaurant_vertices.count()})")
-    print(f"Arêtes  : {edges.count()} couples (client, restaurant) distincts")
+    client_count = client_vertices.count()
+    restaurant_count = restaurant_vertices.count()
+    vertex_count = vertices.count()
+    edge_count = edges.count()
+    duplicate_vertices = (
+        vertices.groupBy("id").count().filter(F.col("count") > 1).count()
+    )
 
-    # ------------------------------------------------------------- 2. degrés
-    banner("Top 10 restaurants par nombre de clients distincts (inDegrees)")
+    print(f"Clients          : {client_count}")
+    print(f"Restaurants      : {restaurant_count}")
+    print(f"Sommets          : {vertex_count}")
+    print(f"Arêtes           : {edge_count}")
+    print(f"Identifiants de sommets dupliqués : {duplicate_vertices}")
+
+    if restaurant_count != EXPECTED_RESTAURANTS:
+        raise ValueError("Le graphe doit contenir exactement 200 restaurants.")
+    if duplicate_vertices:
+        raise ValueError("Le graphe contient des identifiants de sommets dupliqués.")
+
+    return GraphFrame(vertices, edges), vertices, edges
+
+
+def analyze_degrees(graph, restaurants):
+    banner("TOP 10 RESTAURANTS PAR NOMBRE DE CLIENTS DISTINCTS (inDegrees)")
+
+    degrees = graph.inDegrees.alias("d")
+    restaurant_ref = restaurants.alias("r")
     top_restaurants = (
-        g.inDegrees.join(
-            restaurants, g.inDegrees["id"] == restaurants["restaurant_id"]
+        degrees.join(
+            restaurant_ref,
+            F.col("d.id") == F.col("r.restaurant_id"),
+            "inner",
         )
         .select(
-            "restaurant_id", "name",
-            F.col("city").alias("city"),
-            "category", "inDegree",
+            F.col("r.restaurant_id").alias("restaurant_id"),
+            F.col("r.name").alias("name"),
+            F.col("r.city").alias("city"),
+            F.col("r.category").alias("category"),
+            F.col("d.inDegree").alias("inDegree"),
         )
-        .orderBy(F.desc("inDegree"))
+        .orderBy(F.desc("inDegree"), F.asc("restaurant_id"))
         .limit(10)
     )
     top_restaurants.show(truncate=False)
 
-    banner("Top 10 clients fréquentant le plus de restaurants (outDegrees)")
-    top_clients = (
-        g.outDegrees.orderBy(F.desc("outDegree")).limit(10)
-    )
-    top_clients.show(truncate=False)
+    banner("TOP 10 CLIENTS FREQUENTANT LE PLUS DE RESTAURANTS (outDegrees)")
+    graph.outDegrees.orderBy(
+        F.desc("outDegree"), F.asc("id")
+    ).limit(10).show(truncate=False)
 
-    # ------------------------------------------------------------- 3. PageRank
-    banner("PageRank (resetProbability=0.15, maxIter=10)")
-    pr = g.pageRank(resetProbability=0.15, maxIter=10)
-    ranked = pr.vertices.cache()
-    top_pagerank_restaurants = (
-        ranked.filter(F.col("type") == "restaurant")
-        .join(restaurants, ranked["id"] == restaurants["restaurant_id"])
-        .select(
-            "restaurant_id", "name", "city", "category",
-            F.round("pagerank", 4).alias("pagerank"),
+
+def analyze_pagerank(graph, restaurants):
+    banner("TOP 10 RESTAURANTS SELON PAGERANK")
+
+    ranked = graph.pageRank(
+        resetProbability=0.15, maxIter=10
+    ).vertices.cache()
+
+    (ranked.filter(F.col("type") == "restaurant").alias("p")
+        .join(
+            restaurants.alias("r"),
+            F.col("p.id") == F.col("r.restaurant_id"),
+            "inner",
         )
-        .orderBy(F.desc("pagerank"))
+        .select(
+            F.col("r.restaurant_id").alias("restaurant_id"),
+            F.col("r.name").alias("name"),
+            F.col("r.city").alias("city"),
+            F.col("r.category").alias("category"),
+            F.round(F.col("p.pagerank"), 4).alias("pagerank"),
+        )
+        .orderBy(F.desc("pagerank"), F.asc("restaurant_id"))
         .limit(10)
-    )
-    top_pagerank_restaurants.show(truncate=False)
+        .show(truncate=False))
 
-    print("Comparaison avec le top 5 de la Partie 2 (volume de commandes) :")
-    print(
-        "  Le top 5 par volume mesure la POPULARITÉ BRUTE ; le PageRank mesure\n"
-        "  l'INFLUENCE dans le graphe : un restaurant est bien classé s'il est\n"
-        "  fréquenté par des clients eux-mêmes très connectés (donc avec un grand\n"
-        "  outDegree). Un restaurant de quartier commandé 300 fois par 5 clients\n"
-        "  fidèles est populaire mais peu influent ; un restaurant du centre\n"
-        "  commandé par 200 clients différents est mieux classé par PageRank.\n"
-        "  L'écart entre les deux classements est donc attendu et informatif.\n"
-    )
+    return ranked
 
-    # --------------------------------------------- 4. composantes connexes
-    banner("Composantes connexes")
-    components = g.connectedComponents()
-    components.cache()
+
+def analyze_connected_components(graph):
+    banner("COMPOSANTES CONNEXES")
+
+    components = graph.connectedComponents().cache()
     sizes = (
         components.groupBy("component")
         .count()
-        .orderBy(F.desc("count"))
+        .orderBy(F.desc("count"), F.asc("component"))
+        .cache()
     )
-    print(f"Nombre de composantes connexes : {sizes.count()}")
-    print(f"Taille de la plus grande       : {sizes.first()['count']} sommets")
-    print("Taille de la 2e plus grande    : "
-          f"{sizes.take(2)[-1]['count'] if sizes.count() > 1 else 'n/a'} sommets")
-    sizes.limit(5).show()
 
-    # ---------------------------------------------- 5. motifs et reco simple
-    banner("Recherche de motifs : clients ayant commandé dans 2 restaurants "
-           "de la même catégorie")
+    component_count = sizes.count()
+    top_sizes = sizes.take(2)
+    largest = top_sizes[0]["count"] if top_sizes else 0
+    second_largest = top_sizes[1]["count"] if len(top_sizes) > 1 else 0
+
+    print(f"Nombre de composantes connexes : {component_count}")
+    print(f"Taille de la plus grande       : {largest} sommets")
+    print(f"Taille de la deuxième          : {second_largest} sommets")
+    sizes.limit(5).show(truncate=False)
+
+    return components
+
+
+def analyze_motifs(graph, ranked, restaurants):
+    banner("MOTIFS : CLIENTS AYANT COMMANDE DANS DEUX RESTAURANTS DE LA MEME CATEGORIE")
+
     motifs = (
-        g.find("(c)-[e1]->(r1); (c)-[e2]->(r2)")
+        graph.find("(c)-[e1]->(r1); (c)-[e2]->(r2)")
         .filter(
-            "c.type = 'client' AND r1.type = 'restaurant' AND r2.type = 'restaurant'"
+            "c.type = 'client' AND r1.type = 'restaurant' "
+            "AND r2.type = 'restaurant'"
         )
         .filter("r1.categorie = r2.categorie AND r1.id < r2.id")
         .select(
             F.col("c.id").alias("client"),
-            F.col("c.ville").alias("ville"),
             F.col("r1.categorie").alias("categorie"),
             F.col("r1.id").alias("restaurant_1"),
             F.col("r2.id").alias("restaurant_2"),
         )
+        .cache()
     )
+
     print(f"Nombre de motifs trouvés : {motifs.count()}")
     motifs.limit(10).show(truncate=False)
 
-    # Recommandation : pour chaque client, le restaurant le mieux classé
-    # (PageRank) dans la catégorie qu'il aime déjà mais où il n'est jamais allé.
-    visited = g.edges.select(
-        F.col("src").alias("v_client"), F.col("dst").alias("v_restaurant")
-    )
-    preferences = (
-        motifs.groupBy("client", "categorie")
-        .count()
-        .withColumnRenamed("count", "nb_restaurants_meme_categorie")
-    )
+    preferences = motifs.select("client", "categorie").distinct().alias("p")
+    visited = graph.edges.select(
+        F.col("src").alias("v_client"),
+        F.col("dst").alias("v_restaurant"),
+    ).distinct().alias("v")
     ranked_restaurants = (
         ranked.filter(F.col("type") == "restaurant")
-        .select(F.col("id").alias("rec_restaurant"), "pagerank")
+        .select(
+            F.col("id").alias("rec_restaurant"),
+            F.col("pagerank").alias("score"),
+        )
+        .alias("pr")
     )
-    recommendations = (
+
+    candidates = (
         preferences.join(
-            restaurants, F.col("categorie") == F.col("category")
+            restaurants.alias("r"),
+            F.col("p.categorie") == F.col("r.category"),
+            "inner",
         )
         .join(
             ranked_restaurants,
-            F.col("restaurant_id") == F.col("rec_restaurant"),
+            F.col("r.restaurant_id") == F.col("pr.rec_restaurant"),
+            "inner",
         )
         .join(
             visited,
-            (F.col("client") == F.col("v_client"))
-            & (F.col("restaurant_id") == F.col("v_restaurant")),
+            (F.col("p.client") == F.col("v.v_client"))
+            & (F.col("r.restaurant_id") == F.col("v.v_restaurant")),
             "left_anti",
         )
-        .withColumn(
-            "rang",
-            F.row_number().over(
-                Window.partitionBy("client").orderBy(F.desc("pagerank"))
-            ),
+        .select(
+            F.col("p.client").alias("client"),
+            F.col("p.categorie").alias("categorie"),
+            F.col("r.restaurant_id").alias("restaurant_id"),
+            F.col("r.name").alias("name"),
+            F.col("r.city").alias("city"),
+            F.col("pr.score").alias("pagerank"),
         )
+    )
+
+    recommendation_window = Window.partitionBy("client").orderBy(
+        F.desc("pagerank"), F.asc("restaurant_id")
+    )
+    recommendations = (
+        candidates.withColumn("rang", F.row_number().over(recommendation_window))
         .filter(F.col("rang") == 1)
         .select(
-            "client", "categorie", "restaurant_id",
+            "client", "categorie", "restaurant_id", "name", "city",
             F.round("pagerank", 4).alias("pagerank"),
         )
         .orderBy("client")
     )
-    print("Recommandation (1 restaurant par client, jamais commandé, meilleur PageRank) :")
-    recommendations.limit(10).show(truncate=False)
 
-    # ------------------------------------------------- 6. aggregateMessages
-    banner("aggregateMessages : CA total reçu par chaque restaurant")
-    ca_messages = g.aggregateMessages(
+    banner("RECOMMANDATIONS")
+    recommendations.limit(10).show(truncate=False)
+    motifs.unpersist()
+
+
+def analyze_aggregate_messages(graph, restaurants):
+    banner("AGGREGATEMESSAGES : CA TOTAL PAR RESTAURANT")
+
+    ca_messages = graph.aggregateMessages(
         F.sum(AM.msg).alias("ca_recu"),
         sendToDst=AM.edge["montant_total"],
-    )
+    ).select("id", "ca_recu")
+
     ca_groupby = (
-        g.edges.groupBy(F.col("dst").alias("id"))
-        .agg(F.round(F.sum("montant_total"), 2).alias("ca_groupby"))
+        graph.edges.groupBy(F.col("dst").alias("id"))
+        .agg(F.sum("montant_total").alias("ca_groupby"))
     )
-    comparison = ca_messages.join(ca_groupby, "id", "full_outer").cache()
-    ecarts = comparison.filter(
-        F.abs(
-            F.coalesce(F.col("ca_recu"), F.lit(0.0))
-            - F.coalesce(F.col("ca_groupby"), F.lit(0.0))
-        ) > 0.01
+
+    zero = F.lit(0).cast(DecimalType(38, 2))
+    comparison = (
+        ca_messages.join(ca_groupby, "id", "full_outer")
+        .withColumn("ca_recu", F.coalesce(F.col("ca_recu"), zero))
+        .withColumn("ca_groupby", F.coalesce(F.col("ca_groupby"), zero))
+        .withColumn(
+            "ecart",
+            F.abs(F.col("ca_recu") - F.col("ca_groupby")),
+        )
     )
-    print(f"Restaurants avec un écart > 0.01 entre Pregel et groupBy : {ecarts.count()}")
-    (
-        comparison.join(restaurants, comparison["id"] == restaurants["restaurant_id"])
-        .select("restaurant_id", "name", "city",
-                F.round("ca_recu", 2).alias("ca_recu"),
-                F.round("ca_groupby", 2).alias("ca_groupby"))
+
+    ecarts = comparison.filter(F.col("ecart") > F.lit(0.01).cast(DecimalType(38, 2)))
+    mismatch_count = ecarts.count()
+    print(f"Restaurants avec un écart > 0.01 : {mismatch_count}")
+    if mismatch_count > 0:
+        ecarts.show(30, truncate=False)
+
+    banner("TOP 10 RESTAURANTS PAR CHIFFRE D'AFFAIRES")
+    (comparison.alias("c")
+        .join(
+            restaurants.alias("r"),
+            F.col("c.id") == F.col("r.restaurant_id"),
+            "inner",
+        )
+        .select(
+            F.col("r.restaurant_id").alias("restaurant_id"),
+            F.col("r.name").alias("name"),
+            F.col("r.city").alias("city"),
+            F.round(F.col("c.ca_recu"), 2).alias("ca_recu"),
+            F.round(F.col("c.ca_groupby"), 2).alias("ca_groupby"),
+        )
         .orderBy(F.desc("ca_recu"))
         .limit(10)
-        .show(truncate=False)
+        .show(truncate=False))
+
+
+def main():
+    spark = build_spark(
+        "FastFood-04-GraphFrames",
+        extras=("s3", "graphframes"),
     )
 
-    print(
-        "\nPregel (principe) : calcul itératif en super-étapes\n"
-        "  1. chaque sommet envoie un message à ses voisins (ici le montant de\n"
-        "     l'arête est envoyé vers la destination) ;\n"
-        "  2. chaque sommet agrège les messages reçus (sum, min, max...) avec\n"
-        "     aggregateMessages ;\n"
-        "  3. on répète jusqu'à convergence ou maxIter (PageRank : 10 itérations).\n"
-        "GraphX = API RDD en Scala (Graph[VD, ED], Pregel, pas d'optimiseur) ;\n"
-        "GraphFrames = API DataFrame (Catalyst + Tungsten), motifs `find`,\n"
-        "et donc seul utilisable en PySpark."
-    )
+    delivered = vertices = edges = ranked = components = None
+    try:
+        warnings.filterwarnings(
+            "ignore", message="DataFrame.sql_ctx is an internal property.*", category=UserWarning
+        )
+        warnings.filterwarnings(
+            "ignore", message="DataFrame constructor is internal.*", category=UserWarning
+        )
+        spark.sparkContext.setCheckpointDir(f"{LAKE}/checkpoints/graph")
+        spark.sparkContext.setLogLevel("ERROR")
 
-    spark.stop()
+        banner("PARTIE 4 - GRAPHX / GRAPHFRAMES")
+
+        restaurants = load_and_validate_restaurants(spark)
+        delivered = load_and_validate_silver(spark, restaurants)
+        graph, vertices, edges = build_graph(delivered, restaurants)
+
+        analyze_degrees(graph, restaurants)
+        ranked = analyze_pagerank(graph, restaurants)
+        components = analyze_connected_components(graph)
+        analyze_motifs(graph, ranked, restaurants)
+        analyze_aggregate_messages(graph, restaurants)
+
+        banner("PARTIE 4 TERMINEE")
+
+    finally:
+        for dataframe in (delivered, vertices, edges, ranked, components):
+            if dataframe is not None:
+                dataframe.unpersist()
+        spark.stop()
 
 
 if __name__ == "__main__":

@@ -145,7 +145,11 @@ def list_checkpoint_offsets(spark) -> None:
     print(
         "\nChaque batch est un fichier JSON contenant topic/partition/offset.\n"
         "Au redémarrage, Spark relit ce fichier et repart de l'offset suivant :\n"
-        "aucun événement perdu, aucun événement retraité (sink transactionnel).\n"
+        "les événements produits pendant l'arrêt sont bien consommés.\n"
+        "Un batch déjà commité n'est pas rejoué, mais si un batch échoue après\n"
+        "l'écriture du sink et avant le commit du checkpoint, les sinks Parquet\n"
+        "(append) et Delta (append dans foreachBatch) peuvent contenir des\n"
+        "doublons : la garantie de bout en bout est donc at-least-once.\n"
         "À comparer avec kafka-consumer-groups.sh : le groupe Spark n'est pas un\n"
         "consumer group classique, c'est le checkpoint qui fait foi.\n"
         "  docker compose exec kafka /opt/kafka/bin/kafka-consumer-groups.sh \\\n"
@@ -311,22 +315,24 @@ def main() -> None:
     list_checkpoint_offsets(spark)
     show_gold_history(spark)
 
-    banner("Exactly-once : pourquoi ce pipeline le garantit")
+    banner("Reprise après arrêt et limites de l'exactly-once")
     print(
         "1. Source rejouable : Kafka conserve les offsets ; le checkpoint\n"
-        "   (offsets/<batch>) mémorise exactement jusqu'où on a consommé.\n"
-        "2. Traitement déterministe : les agrégats sont recalculables à\n"
-        "   l'identique à partir des offsets (pas d'aléatoire, pas d'heure\n"
-        "   système dans la logique métier).\n"
-        "3. Sink idempotent/transactionnel : Delta Lake commit un fichier\n"
-        "   _delta_log par micro-batch ; si le batch est rejoué, la même\n"
-        "   version est réécrite sans duplication. Le Parquet Silver est\n"
-        "   réécrit par batch après commit du checkpoint : le rejeu écrase\n"
-        "   le même batch (at-least-once côté fichier, doublons éliminés par\n"
-        "   le dédoublonnage order_id/status).\n"
-        "Le sink console, lui, n'a ni transaction ni idempotence : relancer\n"
-        "la requête réaffiche les mêmes lignes, ce qui prouve qu'il ne\n"
-        "garantit pas l'exactly-once de bout en bout.\n"
+        "   (offsets/<batch>) mémorise jusqu'où la requête a consommé.\n"
+        "2. Au redémarrage, Spark reprend au batch suivant le dernier commité :\n"
+        "   les événements produits pendant l'arrêt ne sont pas perdus.\n"
+        "3. Les sinks de ce pipeline ne sont pas idempotents : Bronze et Silver\n"
+        "   sont écrits en Parquet avec mode append dans foreachBatch, et Gold\n"
+        "   est écrit avec mode append dans foreachBatch (Delta Lake assure un\n"
+        "   commit atomique par batch, mais pas la déduplication des lignes\n"
+        "   d'un batch rejoué). Si un batch échoue après l'écriture du sink et\n"
+        "   avant le commit du checkpoint, un rejeu peut créer des doublons.\n"
+        "4. Le sink console n'a ni transaction ni idempotence.\n"
+        "Conclusion : la reprise après arrêt normal est fiable, mais la\n"
+        "garantie de bout en bout est at-least-once, pas exactly-once. Pour\n"
+        "l'exactly-once, il faudrait rendre les sinks idempotents (par exemple\n"
+        "Delta avec MERGE sur order_id/status, ou écriture conditionnée par\n"
+        "batch_id).\n"
     )
 
     spark.stop()
